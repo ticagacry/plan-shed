@@ -3,6 +3,7 @@
 use super::*;
 use crate::app::terminal::{HeaderHit, TermTab};
 use crate::app::workspace::panes::TabDrop;
+use crate::keymap::{self, Action, KeyCode, Lookup, Mods, Os, Preset, Stroke};
 use winc_editor::panes::Axis;
 use winc_pty::protocol::{Event, FromHelper, Line};
 
@@ -24,6 +25,123 @@ fn terminal_app(name: &str) -> (App, PathBuf, DocumentId) {
     app.focus = Focus::Terminal;
     paint(&mut app);
     (app, dir, file)
+}
+
+fn terminal_number(number: char) -> Stroke {
+    let mods = if Os::CURRENT == Os::Mac {
+        Mods::CTRL
+    } else {
+        Mods::CTRL | Mods::SHIFT
+    };
+    Stroke {
+        mods,
+        key: KeyCode::Char(number),
+    }
+}
+
+#[test]
+fn unclaimed_terminal_shortcuts_work_outside_the_terminal() {
+    keymap::install(Preset::Idea, &Default::default());
+    let (mut app, dir, _) = terminal_app("terminal-shortcut-focus");
+    let size = app.terminal_size();
+    app.terminal.tabs.push(TermTab::new(2, size));
+    app.set_terminal_open(false);
+
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(!app.on_shortcut(terminal_number('9')));
+    assert!(!app.terminal.group_shown(app.terminal.group_at));
+    assert!(app.on_shortcut(terminal_number('2')));
+    assert!(app.terminal.group_shown(app.terminal.group_at));
+    assert_eq!(app.terminal.active, 1);
+    assert_eq!(app.focus, Focus::Terminal);
+
+    app.focus = Focus::Tree;
+    assert!(app.on_shortcut(terminal_number('1')));
+    assert_eq!(app.terminal.active, 0);
+    assert_eq!(app.focus, Focus::Terminal);
+
+    app.focus = Focus::Editor;
+    app.config.terminal_enabled = Some(false);
+    assert!(!app.on_shortcut(terminal_number('2')));
+    assert_eq!(app.terminal.active, 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn editor_shortcuts_keep_priority_and_terminal_find_stays_local() {
+    use_vscode_keys();
+    let (mut app, dir, _) = terminal_app("terminal-shortcut-conflict");
+    app.focus = Focus::Editor;
+    let (conflict, expected, find_mods) = if Os::CURRENT == Os::Mac {
+        (terminal_number('1'), Action::FocusTab1, Mods::META)
+    } else {
+        let mods = Mods::CTRL | Mods::SHIFT;
+        (
+            Stroke {
+                mods,
+                key: KeyCode::Char('t'),
+            },
+            Action::ReopenClosed,
+            mods,
+        )
+    };
+    assert!(matches!(
+        app.lookup_shortcut(conflict, None),
+        Lookup::Run(actions) if actions == [expected]
+    ));
+    let find = Stroke {
+        mods: find_mods,
+        key: KeyCode::Char('f'),
+    };
+    assert!(!matches!(
+        app.lookup_shortcut(find, None),
+        Lookup::Run(actions) if actions.contains(&Action::FindInTerminal)
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn terminal_chords_leave_editor_prefixes_and_text_input_alone() {
+    let mods = if Os::CURRENT == Os::Mac {
+        Mods::META
+    } else {
+        Mods::CTRL
+    };
+    let editor_prefix = Stroke {
+        mods,
+        key: KeyCode::Char('k'),
+    };
+    let free_prefix = Stroke {
+        mods: mods | Mods::SHIFT,
+        key: KeyCode::F(11),
+    };
+    let letter = Stroke {
+        mods: Mods::NONE,
+        key: KeyCode::Char('x'),
+    };
+    let mut custom = keymap::Custom::default();
+    custom.set(
+        Action::FocusTerminal1,
+        vec![
+            (editor_prefix, Some(letter)),
+            (free_prefix, Some(letter)),
+            (letter, None),
+        ],
+    );
+    keymap::install(Preset::VsCode, &custom);
+
+    let (mut app, dir, _) = terminal_app("terminal-shortcut-chord");
+    app.focus = Focus::Editor;
+    assert!(!app.on_shortcut(letter));
+    assert!(app.on_shortcut(editor_prefix));
+    assert!(app.pending_chord.is_some());
+    assert!(app.on_shortcut(letter));
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(app.on_shortcut(free_prefix));
+    assert!(app.pending_chord.is_some());
+    assert!(app.on_shortcut(letter));
+    assert_eq!(app.focus, Focus::Terminal);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn editor_tab(app: &App, document: DocumentId) -> Rect {
